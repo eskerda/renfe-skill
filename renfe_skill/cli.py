@@ -4,14 +4,14 @@ import argparse
 import sys
 from datetime import datetime
 
-from .gtfs_static import download_gtfs, find_routes, find_trips, get_active_services, load_stops, search_schedule, search_departures, search_arrivals, AmbiguousStopError
+from .gtfs_static import download_gtfs, find_routes, find_trips, get_active_services, load_stops, search_schedule, search_departures, search_arrivals, AmbiguousStopError, extract_train_number
 from .gtfs_rt import get_alerts, get_trip_updates, get_vehicle_positions
 
 
 def _get_train_numbers_for_lines(db_path, lines: set[str], services: set[str]) -> set[str]:
-    """Extract train numbers for multiple lines from GTFS static trips in one query.
+    """Extract train numbers for multiple lines from GTFS static trips.
 
-    Maps trip_ids like '5173X15778R11' to train numbers like '15778'.
+    Uses unified extract_train_number for both cercanías and LD formats.
     """
     all_routes = []
     for ln in lines:
@@ -22,21 +22,11 @@ def _get_train_numbers_for_lines(db_path, lines: set[str], services: set[str]) -
     route_ids = {r["route_id"] for r in all_routes}
     trips = find_trips(db_path, route_ids, services)
 
-    # Build short_name set for splitting
-    short_names = {r["route_short_name"] for r in all_routes}
-
     train_numbers = set()
     for t in trips:
-        tid = t["trip_id"]
-        for short in short_names:
-            if short in tid:
-                num = tid.split(short)[0]
-                for s in services:
-                    if num.startswith(s):
-                        num = num[len(s):]
-                        break
-                if num:
-                    train_numbers.add(num)
+        num = extract_train_number(t["trip_id"])
+        if num != t["trip_id"]:
+            train_numbers.add(num)
     return train_numbers
 
 
@@ -96,15 +86,128 @@ def _fetch_delays(db_path, lines: set[str], date_str: str, skip_rt: bool = False
     return delay_by_train, train_numbers
 
 
+def _fmt_time(t: str) -> str:
+    """Format GTFS time string to HH:MM, padding single-digit hours.
+
+    GTFS uses 24:xx, 25:xx etc. for times past midnight — normalize to 00:xx, 01:xx.
+    """
+    t = t.strip()
+    if len(t) >= 7 and t[1] == ":":  # e.g. "8:30:00"
+        t = "0" + t
+    h, m = int(t[:2]), int(t[3:5])
+    return f"{h % 24:02d}:{m:02d}"
+
+
 def _train_label(trip_id: str, train_numbers: set[str]) -> str:
     """Extract a human-readable train number from a trip_id."""
-    for num in sorted(train_numbers, key=len, reverse=True):
-        if num in trip_id:
-            return num
-    for num in sorted(train_numbers, key=len, reverse=True):
-        if trip_id.startswith(num):
-            return num
+    num = extract_train_number(trip_id)
+    if num != trip_id:
+        return num
+    # Fallback: match against known train numbers
+    for n in sorted(train_numbers, key=len, reverse=True):
+        if n in trip_id:
+            return n
     return trip_id
+
+
+def _render_schedule_table(
+    results: list[dict],
+    delay_by_train: dict[str, int],
+    all_train_numbers: set[str],
+    enable_rt: bool,
+    time_fields: dict[str, str],  # e.g., {"departure": "departure_time", "arrival": "arrival_time"}
+    show_line_column: bool,
+    trailing_column: dict[str, str] | None,  # e.g., {"name": "Destination", "field": "destination"}
+    count_label: str,
+) -> None:
+    """Render a schedule table with consistent formatting.
+
+    Args:
+        results: List of result dicts from search functions
+        delay_by_train: Map of train labels to delay in seconds
+        all_train_numbers: Set of known train numbers for label extraction
+        enable_rt: Whether to show realtime delay column
+        time_fields: Dict mapping column names to result fields (e.g., {"departure": "departure_time"})
+        show_line_column: Whether to show the line column
+        trailing_column: Optional trailing column spec (name and field)
+        count_label: Label for count line (e.g., "trips", "departures")
+    """
+    # Calculate dynamic column widths
+    line_w = max((len(r["line"]) for r in results), default=4) if show_line_column else 0
+    line_w = max(line_w, 4)
+    has_type = any(r.get("train_type") for r in results)
+    type_w = max((len(r.get("train_type", "")) for r in results), default=4) if has_type else 0
+    type_w = max(type_w, 4)
+
+    # Build header and separator
+    hdr = f"{'Train':>7}"
+    sep = f"{'─' * 7}"
+
+    if show_line_column:
+        hdr += f"  {'Line':>{line_w}}"
+        sep += f"  {'─' * line_w}"
+
+    for col_name in time_fields:
+        width = 10 if col_name.lower() == "departure" else 8
+        hdr += f"  {col_name.title():>{width}}"
+        sep += f"  {'─' * width}"
+
+    if has_type:
+        hdr += f"  {'Type':>{type_w}}"
+        sep += f"  {'─' * type_w}"
+
+    if enable_rt:
+        hdr += f"  {'Delay':>7}"
+        sep += f"  {'─' * 7}"
+
+    if trailing_column:
+        hdr += f"  {trailing_column['name']}"
+        sep += f"  {'─' * 30}"
+
+    print(hdr)
+    print(sep)
+
+    # Render rows
+    for r in results:
+        label = _train_label(r["trip_id"], all_train_numbers)
+
+        # Get delay info and format times
+        delay_s = delay_by_train.get(label)
+        delay_str = ""
+        times = {}
+
+        for col_name, field in time_fields.items():
+            t = _fmt_time(r[field])
+            # Apply delay marker to first time column only
+            if enable_rt and delay_s and delay_s != 0 and not delay_str:
+                delay_min = delay_s / 60
+                sign = "+" if delay_s > 0 else ""
+                delay_str = f"{sign}{delay_min:.0f}m"
+                t = f"*{t}"
+            times[col_name] = t
+
+        # Build row
+        row = f"{label:>7}"
+
+        if show_line_column:
+            row += f"  {r['line']:>{line_w}}"
+
+        for col_name in time_fields:
+            width = 10 if col_name.lower() == "departure" else 8
+            row += f"  {times[col_name]:>{width}}"
+
+        if has_type:
+            row += f"  {r.get('train_type', ''):>{type_w}}"
+
+        if enable_rt:
+            row += f"  {delay_str:>7}"
+
+        if trailing_column:
+            row += f"  {r[trailing_column['field']]}"
+
+        print(row)
+
+    print(f"\n{len(results)} {count_label}.")
 
 
 def cmd_schedule(args):
@@ -134,6 +237,7 @@ def cmd_schedule(args):
     lines_in_results = {r["line"] for r in results}
     delay_by_train, all_train_numbers = _fetch_delays(zip_path, lines_in_results, date_str, skip_rt=args.no_rt)
 
+    # Print title and time filter
     multi_line = len(lines_in_results) > 1
     header_line = ", ".join(sorted(lines_in_results)) if multi_line else results[0].get("line", "")
     print(f"Schedule for {header_line}: {results[0]['origin_stop']} → {results[0]['destination_stop']} on {date_str}")
@@ -146,42 +250,17 @@ def cmd_schedule(args):
         print(f"({time_filter})")
     print()
 
-    rt = not args.no_rt
-    if multi_line:
-        hdr = f"{'Train':>7}  {'Line':>4}  {'Departure':>10}  {'Arrival':>8}  {'Type':>4}"
-        sep = f"{'─' * 7}  {'─' * 4}  {'─' * 10}  {'─' * 8}  {'─' * 4}"
-    else:
-        hdr = f"{'Train':>7}  {'Departure':>10}  {'Arrival':>8}  {'Type':>4}"
-        sep = f"{'─' * 7}  {'─' * 10}  {'─' * 8}  {'─' * 4}"
-    if rt:
-        hdr += f"  {'Delay':>7}"
-        sep += f"  {'─' * 7}"
-    print(hdr)
-    print(sep)
-
-    for r in results:
-        tt = r.get('train_type', '?')
-        label = _train_label(r["trip_id"], all_train_numbers)
-        delay_s = delay_by_train.get(label)
-        dep = r["departure_time"][:5]
-        arr = r["arrival_time"][:5]
-
-        delay_str = ""
-        if rt and delay_s and delay_s != 0:
-            delay_min = delay_s / 60
-            sign = "+" if delay_s > 0 else ""
-            delay_str = f"{sign}{delay_min:.0f}m"
-            dep = f"*{dep}"
-
-        if multi_line:
-            row = f"{label:>7}  {r['line']:>4}  {dep:>10}  {arr:>8}  {tt:>4}"
-        else:
-            row = f"{label:>7}  {dep:>10}  {arr:>8}  {tt:>4}"
-        if rt:
-            row += f"  {delay_str:>7}"
-        print(row)
-
-    print(f"\n{len(results)} trips found.")
+    # Render table
+    _render_schedule_table(
+        results=results,
+        delay_by_train=delay_by_train,
+        all_train_numbers=all_train_numbers,
+        enable_rt=not args.no_rt,
+        time_fields={"departure": "departure_time", "arrival": "arrival_time"},
+        show_line_column=multi_line,
+        trailing_column=None,
+        count_label="trips found",
+    )
 
 
 def cmd_departures(args):
@@ -209,6 +288,7 @@ def cmd_departures(args):
     lines_in_results = {r["line"] for r in results}
     delay_by_train, all_train_numbers = _fetch_delays(db_path, lines_in_results, date_str, skip_rt=args.no_rt)
 
+    # Print title and time filter
     stop_name = results[0]["stop_name"]
     print(f"Departures from {stop_name} on {date_str}")
     time_filter = ""
@@ -219,36 +299,18 @@ def cmd_departures(args):
     if time_filter:
         print(f"({time_filter})")
     print()
-    rt = not args.no_rt
-    hdr = f"{'Train':>7}  {'Line':>4}  {'Departure':>10}"
-    sep = f"{'─' * 7}  {'─' * 4}  {'─' * 10}"
-    if rt:
-        hdr += f"  {'Delay':>7}"
-        sep += f"  {'─' * 7}"
-    hdr += "  Destination"
-    sep += f"  {'─' * 30}"
-    print(hdr)
-    print(sep)
 
-    for r in results:
-        label = _train_label(r["trip_id"], all_train_numbers)
-        delay_s = delay_by_train.get(label)
-        dep = r["time"][:5]
-
-        delay_str = ""
-        if rt and delay_s and delay_s != 0:
-            delay_min = delay_s / 60
-            sign = "+" if delay_s > 0 else ""
-            delay_str = f"{sign}{delay_min:.0f}m"
-            dep = f"*{dep}"
-
-        row = f"{label:>7}  {r['line']:>4}  {dep:>10}"
-        if rt:
-            row += f"  {delay_str:>7}"
-        row += f"  {r['destination']}"
-        print(row)
-
-    print(f"\n{len(results)} departures.")
+    # Render table
+    _render_schedule_table(
+        results=results,
+        delay_by_train=delay_by_train,
+        all_train_numbers=all_train_numbers,
+        enable_rt=not args.no_rt,
+        time_fields={"departure": "time"},
+        show_line_column=True,
+        trailing_column={"name": "Destination", "field": "destination"},
+        count_label="departures",
+    )
 
 
 def cmd_arrivals(args):
@@ -276,6 +338,7 @@ def cmd_arrivals(args):
     lines_in_results = {r["line"] for r in results}
     delay_by_train, all_train_numbers = _fetch_delays(db_path, lines_in_results, date_str, skip_rt=args.no_rt)
 
+    # Print title and time filter
     stop_name = results[0]["stop_name"]
     print(f"Arrivals at {stop_name} on {date_str}")
     time_filter = ""
@@ -286,36 +349,18 @@ def cmd_arrivals(args):
     if time_filter:
         print(f"({time_filter})")
     print()
-    rt = not args.no_rt
-    hdr = f"{'Train':>7}  {'Line':>4}  {'Arrival':>10}"
-    sep = f"{'─' * 7}  {'─' * 4}  {'─' * 10}"
-    if rt:
-        hdr += f"  {'Delay':>7}"
-        sep += f"  {'─' * 7}"
-    hdr += "  Origin"
-    sep += f"  {'─' * 30}"
-    print(hdr)
-    print(sep)
 
-    for r in results:
-        label = _train_label(r["trip_id"], all_train_numbers)
-        delay_s = delay_by_train.get(label)
-        arr = r["time"][:5]
-
-        delay_str = ""
-        if rt and delay_s and delay_s != 0:
-            delay_min = delay_s / 60
-            sign = "+" if delay_s > 0 else ""
-            delay_str = f"{sign}{delay_min:.0f}m"
-            arr = f"*{arr}"
-
-        row = f"{label:>7}  {r['line']:>4}  {arr:>10}"
-        if rt:
-            row += f"  {delay_str:>7}"
-        row += f"  {r['origin']}"
-        print(row)
-
-    print(f"\n{len(results)} arrivals.")
+    # Render table
+    _render_schedule_table(
+        results=results,
+        delay_by_train=delay_by_train,
+        all_train_numbers=all_train_numbers,
+        enable_rt=not args.no_rt,
+        time_fields={"arrival": "time"},
+        show_line_column=True,
+        trailing_column={"name": "Origin", "field": "origin"},
+        count_label="arrivals",
+    )
 
 
 def cmd_alerts(args):
@@ -486,16 +531,19 @@ def cmd_routes(args):
 
 
 def main():
+    # Shared flags inherited by every subcommand
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--refresh", action="store_true", help="Force refresh GTFS data")
+    common.add_argument("--no-rt", action="store_true", help="Skip realtime delay lookups (faster)")
+
     parser = argparse.ArgumentParser(
         prog="renfe",
         description="RENFE Cercanías schedule and alerts via GTFS",
     )
-    parser.add_argument("--refresh", action="store_true", help="Force refresh GTFS data")
-    parser.add_argument("--no-rt", action="store_true", help="Skip realtime delay lookups (faster)")
     sub = parser.add_subparsers(dest="command", required=True)
 
     # schedule
-    p_sched = sub.add_parser("schedule", aliases=["s"], help="Search departures")
+    p_sched = sub.add_parser("schedule", aliases=["s"], parents=[common], help="Search departures")
     p_sched.add_argument("--line", "-l", help="Line name (e.g. R11, C1). Omit to search all lines.")
     p_sched.add_argument("--from", "-f", dest="origin", required=True, help="Origin stop (partial name)")
     p_sched.add_argument("--to", "-t", dest="destination", required=True, help="Destination stop (partial name)")
@@ -505,7 +553,7 @@ def main():
     p_sched.set_defaults(func=cmd_schedule)
 
     # departures
-    p_dep = sub.add_parser("departures", aliases=["dep"], help="Station departures board")
+    p_dep = sub.add_parser("departures", aliases=["dep"], parents=[common], help="Station departures board")
     p_dep.add_argument("--stop", "-s", required=True, help="Stop name (partial match)")
     p_dep.add_argument("--line", "-l", help="Filter by line")
     p_dep.add_argument("--date", "-d", help="Date YYYYMMDD (default: today)")
@@ -514,7 +562,7 @@ def main():
     p_dep.set_defaults(func=cmd_departures)
 
     # arrivals
-    p_arr = sub.add_parser("arrivals", aliases=["arr"], help="Station arrivals board")
+    p_arr = sub.add_parser("arrivals", aliases=["arr"], parents=[common], help="Station arrivals board")
     p_arr.add_argument("--stop", "-s", required=True, help="Stop name (partial match)")
     p_arr.add_argument("--line", "-l", help="Filter by line")
     p_arr.add_argument("--date", "-d", help="Date YYYYMMDD (default: today)")
@@ -523,27 +571,27 @@ def main():
     p_arr.set_defaults(func=cmd_arrivals)
 
     # alerts
-    p_alerts = sub.add_parser("alerts", aliases=["a"], help="Service alerts for a line")
+    p_alerts = sub.add_parser("alerts", aliases=["a"], parents=[common], help="Service alerts for a line")
     p_alerts.add_argument("--line", "-l", required=True, help="Line name (e.g. R11)")
     p_alerts.set_defaults(func=cmd_alerts)
 
     # delays
-    p_delays = sub.add_parser("delays", aliases=["d"], help="Current delays for a line")
+    p_delays = sub.add_parser("delays", aliases=["d"], parents=[common], help="Current delays for a line")
     p_delays.add_argument("--line", "-l", required=True, help="Line name (e.g. R11)")
     p_delays.set_defaults(func=cmd_delays)
 
     # positions
-    p_pos = sub.add_parser("positions", aliases=["p"], help="Live train positions")
+    p_pos = sub.add_parser("positions", aliases=["p"], parents=[common], help="Live train positions")
     p_pos.add_argument("--line", "-l", required=True, help="Line name (e.g. R11)")
     p_pos.set_defaults(func=cmd_positions)
 
     # stops
-    p_stops = sub.add_parser("stops", help="List stops on a line")
+    p_stops = sub.add_parser("stops", parents=[common], help="List stops on a line")
     p_stops.add_argument("--line", "-l", required=True, help="Line name (e.g. R11)")
     p_stops.set_defaults(func=cmd_stops)
 
     # routes
-    p_routes = sub.add_parser("routes", aliases=["r"], help="List available lines")
+    p_routes = sub.add_parser("routes", aliases=["r"], parents=[common], help="List available lines")
     p_routes.add_argument("--line", "-l", help="Filter by line name")
     p_routes.add_argument("--nucleus", "-n", help="Filter by network/city (e.g. Madrid, Barcelona)")
     p_routes.set_defaults(func=cmd_routes)

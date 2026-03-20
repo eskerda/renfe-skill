@@ -12,7 +12,7 @@ from pathlib import Path
 
 import requests
 
-from .config import GTFS_STATIC_URL, NUCLEUS_NAMES
+from .config import GTFS_STATIC_URL, GTFS_STATIC_URL_LD, NUCLEUS_NAMES
 
 
 class AmbiguousStopError(Exception):
@@ -21,6 +21,141 @@ class AmbiguousStopError(Exception):
         self.query = query
         self.matches = matches
         super().__init__(f"Multiple stops match '{query}': {', '.join(matches)}")
+
+
+def extract_train_number(trip_id: str) -> str:
+    """Extract train number from any trip_id format.
+
+    Cercanías: '5175V15720R11' -> '15720'
+    LD: '0810912026-03-19' -> '08109'
+    """
+    import re
+    # LD format: 5 digits + variant + date
+    m = re.match(r'^(\d{5})\d\d{4}-\d{2}-\d{2}$', trip_id)
+    if m:
+        return m.group(1)
+    # Cercanías format: prefix + train_number + line_name
+    m = re.search(r'(\d{5})[A-Z]', trip_id)
+    if m:
+        return m.group(1)
+    return trip_id
+
+
+# Map LD line names to short type labels matching our classifier output
+_LD_TYPE_MAP = {
+    "REGIONAL": "R",
+    "REG.EXP.": "RE",
+}
+
+
+def _merge_and_deduplicate(results: list[dict]) -> list[dict]:
+    """Merge, deduplicate, classify, and clean results from both feeds.
+
+    Handles:
+    1. Cross-feed merge: same train in both cercanías and LD feeds. Merges the cercanías
+       line code (R11, R15) with the LD type (MD, REG.EXP.) so e.g. LD "MD" + cercanías
+       "R11" becomes line=R11, train_type=MD.
+    2. LD variants dedup: same train number with different commercial IDs (e.g. 00626-1 vs 00626-2),
+       identical at origin/destination but diverging later. Keep first seen.
+    3. Train type classification: for cercanías lines with intermediate_stops, classify as MD/R.
+    4. Strip internal fields (source) before returning.
+
+    Returns clean results ready to use.
+    """
+    if not results:
+        return results
+
+    def _result_times(r: dict) -> tuple[str, str]:
+        dep = _pad_time(r.get("departure_time") or r.get("time", ""))[:5]
+        arr = _pad_time(r.get("arrival_time") or r.get("time", ""))[:5]
+        return dep, arr
+
+    # Pass 1: Cross-feed merge (cercanías line code + LD type)
+    has_sources = any(r.get("source") for r in results)
+    if has_sources:
+        ld_by_key: dict[tuple, dict] = {}  # (train_num, dep, arr) -> LD result
+        ld_results = []
+        cer_results = []
+
+        for r in results:
+            if r.get("source") == "ld":
+                ld_results.append(r)
+                num = extract_train_number(r["trip_id"])
+                key = (num, *_result_times(r))
+                ld_by_key.setdefault(key, r)
+            else:
+                cer_results.append(r)
+
+        if ld_results:
+            # Enrich LD results with cercanías line codes
+            for r in cer_results:
+                num = extract_train_number(r["trip_id"])
+                key = (num, *_result_times(r))
+                ld_match = ld_by_key.get(key)
+                if ld_match:
+                    # Merge: cercanías has line code, LD has type (in its "line" field)
+                    ld_type = ld_match["line"]
+                    ld_match["train_type"] = _LD_TYPE_MAP.get(ld_type, ld_type)
+                    ld_match["line"] = r["line"]
+
+            # Keep cercanías results that don't overlap with LD
+            seen_ld_nums = {extract_train_number(r["trip_id"]) for r in ld_results}
+            seen_ld_times = {_result_times(r) for r in ld_results}
+            results = list(ld_results)
+            for r in cer_results:
+                num = extract_train_number(r["trip_id"])
+                if num not in seen_ld_nums and _result_times(r) not in seen_ld_times:
+                    results.append(r)
+
+    # Pass 2: Variant dedup (same train number + same dep/arr times)
+    seen: set[tuple] = set()
+    deduped = []
+    for r in results:
+        num = extract_train_number(r["trip_id"])
+        dep, arr = _result_times(r)
+        key = (num, dep, arr)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(r)
+
+    # Pass 3: Classify train types (only for results with intermediate_stops)
+    has_intermediate_stops = deduped and "intermediate_stops" in deduped[0]
+    if has_intermediate_stops:
+        from .train_type import classify
+
+        by_line: dict[str, list[dict]] = {}
+        for r in deduped:
+            by_line.setdefault(r["line"], []).append(r)
+
+        for line_name, line_results in by_line.items():
+            has_cercanias = any(r.get("source") == "cercanias" for r in line_results)
+            untyped = [r for r in line_results if not r.get("train_type")]
+            if has_cercanias and len(line_results) > 1 and untyped:
+                max_stops = max(r["intermediate_stops"] for r in line_results)
+                for r in untyped:
+                    r["train_type"] = classify(r["intermediate_stops"], max_stops).value
+            else:
+                for r in untyped:
+                    r["train_type"] = ""
+    else:
+        # Ensure all results have train_type field (even if empty)
+        for r in deduped:
+            if not r.get("train_type"):
+                r["train_type"] = ""
+
+    # Pass 4: Strip internal fields
+    for r in deduped:
+        r.pop("source", None)
+
+    return deduped
+
+
+def _pad_time(t: str) -> str:
+    """Pad GTFS time to HH:MM:SS for consistent comparison."""
+    t = t.strip()
+    if len(t) >= 7 and t[1] == ":":
+        t = "0" + t
+    return t
 
 
 def _normalize(text: str) -> str:
@@ -35,35 +170,103 @@ CACHE_MAX_AGE = 3600 * 24 * 7  # 1 week
 
 
 def _zip_path() -> Path:
-    return CACHE_DIR / "gtfs.zip"
+    return CACHE_DIR / "gtfs_cer.zip"
+
+
+def _zip_path_ld() -> Path:
+    return CACHE_DIR / "gtfs_ld.zip"
 
 
 def _db_path() -> Path:
     return CACHE_DIR / "gtfs.db"
 
 
-def _needs_download() -> bool:
-    p = _zip_path()
-    if not p.exists():
+def _needs_download(zip_path: Path) -> bool:
+    if not zip_path.exists():
         return True
-    return (time.time() - p.stat().st_mtime) > CACHE_MAX_AGE
+    return (time.time() - zip_path.stat().st_mtime) > CACHE_MAX_AGE
 
 
 def _needs_rebuild() -> bool:
     db = _db_path()
-    zp = _zip_path()
     if not db.exists():
         return True
-    return db.stat().st_mtime < zp.stat().st_mtime
+    db_mtime = db.stat().st_mtime
+    for zp in [_zip_path(), _zip_path_ld()]:
+        if zp.exists() and db_mtime < zp.stat().st_mtime:
+            return True
+    return False
 
 
-def _build_db(zip_path: Path, db_path: Path) -> None:
-    """Build SQLite database from GTFS zip. ~10s one-time cost."""
+def _stripped_reader(zf, filename):
+    """CSV reader that strips both keys and values."""
+    with zf.open(filename) as f:
+        reader = csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig"))
+        for row in reader:
+            yield {k.strip(): v.strip() for k, v in row.items()}
+
+
+def _load_zip_into_db(conn: sqlite3.Connection, zip_path: Path, source: str) -> None:
+    """Load a GTFS zip into the database."""
+    with zipfile.ZipFile(zip_path) as zf:
+        # stops — upsert (shared between feeds)
+        conn.executemany(
+            "INSERT OR REPLACE INTO stops VALUES (?,?,?,?,?)",
+            ((r["stop_id"], r["stop_name"], _normalize(r["stop_name"]),
+              float(r["stop_lat"]), float(r["stop_lon"]))
+             for r in _stripped_reader(zf, "stops.txt"))
+        )
+
+        # routes
+        conn.executemany(
+            "INSERT OR IGNORE INTO routes VALUES (?,?,?,?,?)",
+            ((r["route_id"], r["route_short_name"], r["route_long_name"],
+              NUCLEUS_NAMES.get(r["route_id"][:2], r["route_id"][:2]),
+              source)
+             for r in _stripped_reader(zf, "routes.txt"))
+        )
+
+        # calendar
+        conn.executemany(
+            "INSERT OR IGNORE INTO calendar VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ((r["service_id"],
+              int(r["monday"]), int(r["tuesday"]), int(r["wednesday"]),
+              int(r["thursday"]), int(r["friday"]), int(r["saturday"]),
+              int(r["sunday"]), r["start_date"], r["end_date"])
+             for r in _stripped_reader(zf, "calendar.txt"))
+        )
+
+        # calendar_dates (exceptions)
+        filenames = zf.namelist()
+        if "calendar_dates.txt" in filenames:
+            conn.executemany(
+                "INSERT OR IGNORE INTO calendar_dates VALUES (?,?,?)",
+                ((r["service_id"], r["date"], int(r["exception_type"]))
+                 for r in _stripped_reader(zf, "calendar_dates.txt"))
+            )
+
+        # trips
+        conn.executemany(
+            "INSERT OR IGNORE INTO trips VALUES (?,?,?)",
+            ((r["trip_id"], r["route_id"], r["service_id"])
+             for r in _stripped_reader(zf, "trips.txt"))
+        )
+
+        # stop_times
+        conn.executemany(
+            "INSERT INTO stop_times VALUES (?,?,?,?,?)",
+            ((r["trip_id"], r["stop_id"], r["arrival_time"],
+              r["departure_time"], int(r["stop_sequence"]))
+             for r in _stripped_reader(zf, "stop_times.txt"))
+        )
+
+
+def _build_db(zip_paths: list[tuple[Path, str]], db_path: Path) -> None:
+    """Build SQLite database from GTFS zips. ~10s one-time cost."""
     import sys
     print("Building schedule database...", end=" ", flush=True, file=sys.stderr)
     start = time.time()
 
-    # Remove stale db if exists
     if db_path.exists():
         db_path.unlink()
 
@@ -83,7 +286,8 @@ def _build_db(zip_path: Path, db_path: Path) -> None:
             route_id TEXT PRIMARY KEY,
             route_short_name TEXT,
             route_long_name TEXT,
-            nucleus TEXT
+            nucleus TEXT,
+            source TEXT
         );
         CREATE TABLE calendar (
             service_id TEXT PRIMARY KEY,
@@ -91,6 +295,11 @@ def _build_db(zip_path: Path, db_path: Path) -> None:
             thursday INTEGER, friday INTEGER, saturday INTEGER, sunday INTEGER,
             start_date TEXT,
             end_date TEXT
+        );
+        CREATE TABLE calendar_dates (
+            service_id TEXT,
+            date TEXT,
+            exception_type INTEGER
         );
         CREATE TABLE trips (
             trip_id TEXT PRIMARY KEY,
@@ -106,54 +315,9 @@ def _build_db(zip_path: Path, db_path: Path) -> None:
         );
     """)
 
-    def _stripped_reader(zf, filename):
-        """CSV reader that strips both keys and values."""
-        with zf.open(filename) as f:
-            reader = csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig"))
-            for row in reader:
-                yield {k.strip(): v.strip() for k, v in row.items()}
-
-    with zipfile.ZipFile(zip_path) as zf:
-        # stops
-        conn.executemany(
-            "INSERT INTO stops VALUES (?,?,?,?,?)",
-            ((r["stop_id"], r["stop_name"], _normalize(r["stop_name"]),
-              float(r["stop_lat"]), float(r["stop_lon"]))
-             for r in _stripped_reader(zf, "stops.txt"))
-        )
-
-        # routes
-        conn.executemany(
-            "INSERT INTO routes VALUES (?,?,?,?)",
-            ((r["route_id"], r["route_short_name"], r["route_long_name"],
-              NUCLEUS_NAMES.get(r["route_id"][:2], r["route_id"][:2]))
-             for r in _stripped_reader(zf, "routes.txt"))
-        )
-
-        # calendar
-        conn.executemany(
-            "INSERT INTO calendar VALUES (?,?,?,?,?,?,?,?,?,?)",
-            ((r["service_id"],
-              int(r["monday"]), int(r["tuesday"]), int(r["wednesday"]),
-              int(r["thursday"]), int(r["friday"]), int(r["saturday"]),
-              int(r["sunday"]), r["start_date"], r["end_date"])
-             for r in _stripped_reader(zf, "calendar.txt"))
-        )
-
-        # trips
-        conn.executemany(
-            "INSERT INTO trips VALUES (?,?,?)",
-            ((r["trip_id"], r["route_id"], r["service_id"])
-             for r in _stripped_reader(zf, "trips.txt"))
-        )
-
-        # stop_times — the big one
-        conn.executemany(
-            "INSERT INTO stop_times VALUES (?,?,?,?,?)",
-            ((r["trip_id"], r["stop_id"], r["arrival_time"],
-              r["departure_time"], int(r["stop_sequence"]))
-             for r in _stripped_reader(zf, "stop_times.txt"))
-        )
+    for zip_path, source in zip_paths:
+        if zip_path.exists():
+            _load_zip_into_db(conn, zip_path, source)
 
     # Indexes — built after bulk insert for speed
     conn.executescript("""
@@ -162,31 +326,38 @@ def _build_db(zip_path: Path, db_path: Path) -> None:
         CREATE INDEX idx_trips_route_id ON trips(route_id);
         CREATE INDEX idx_trips_service_id ON trips(service_id);
         CREATE INDEX idx_routes_short_name ON routes(route_short_name);
+        CREATE INDEX idx_calendar_dates_service ON calendar_dates(service_id, date);
     """)
 
     conn.commit()
     conn.close()
 
-    # Set db mtime to match zip mtime
-    zip_mtime = zip_path.stat().st_mtime
-    os.utime(db_path, (zip_mtime, zip_mtime))
+    # Set db mtime to latest zip mtime
+    latest_mtime = max(zp.stat().st_mtime for zp, _ in zip_paths if zp.exists())
+    os.utime(db_path, (latest_mtime, latest_mtime))
 
     elapsed = time.time() - start
     print(f"done ({elapsed:.1f}s)", file=sys.stderr)
 
 
 def download_gtfs(force: bool = False) -> Path:
-    """Download GTFS zip if stale, build SQLite DB if needed. Returns path to DB."""
+    """Download GTFS zips if stale, build SQLite DB if needed. Returns path to DB."""
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    zp = _zip_path()
-    if force or _needs_download():
-        resp = requests.get(GTFS_STATIC_URL, timeout=120)
-        resp.raise_for_status()
-        zp.write_bytes(resp.content)
+
+    zips = [
+        (_zip_path(), GTFS_STATIC_URL, "cercanias"),
+        (_zip_path_ld(), GTFS_STATIC_URL_LD, "ld"),
+    ]
+
+    for zp, url, _ in zips:
+        if force or _needs_download(zp):
+            resp = requests.get(url, timeout=120)
+            resp.raise_for_status()
+            zp.write_bytes(resp.content)
 
     db = _db_path()
     if force or _needs_rebuild():
-        _build_db(zp, db)
+        _build_db([(zp, source) for zp, _, source in zips], db)
 
     return db
 
@@ -228,17 +399,40 @@ def find_routes(db_path: Path, line: str | None = None, nucleus: str | None = No
     return [dict(r) for r in rows]
 
 
-def get_active_services(db_path: Path, date_str: str) -> set[str]:
-    """Get service_ids active on a given date (YYYYMMDD)."""
+def _get_active_services(conn: sqlite3.Connection, date_str: str) -> set[str]:
+    """Get service_ids active on a given date using an existing connection.
+
+    Uses calendar.txt for regular schedules, then applies calendar_dates.txt
+    exceptions (type 1 = added, type 2 = removed).
+    """
     dt = datetime.strptime(date_str, "%Y%m%d")
     day_col = dt.strftime("%A").lower()
-    conn = _connect(db_path)
+
     rows = conn.execute(
         f"SELECT service_id FROM calendar WHERE start_date <= ? AND end_date >= ? AND {day_col} = 1",
         (date_str, date_str)
     ).fetchall()
+    services = {r["service_id"] for r in rows}
+
+    exceptions = conn.execute(
+        "SELECT service_id, exception_type FROM calendar_dates WHERE date = ?",
+        (date_str,)
+    ).fetchall()
+    for e in exceptions:
+        if e["exception_type"] == 1:
+            services.add(e["service_id"])
+        elif e["exception_type"] == 2:
+            services.discard(e["service_id"])
+
+    return services
+
+
+def get_active_services(db_path: Path, date_str: str) -> set[str]:
+    """Get service_ids active on a given date (YYYYMMDD)."""
+    conn = _connect(db_path)
+    services = _get_active_services(conn, date_str)
     conn.close()
-    return {r["service_id"] for r in rows}
+    return services
 
 
 def find_trips(db_path: Path, route_ids: set[str], service_ids: set[str] | None = None) -> list[dict]:
@@ -276,6 +470,56 @@ def find_stop_times(db_path: Path, trip_ids: set[str]) -> dict[str, list[dict]]:
     return by_trip
 
 
+def _resolve_trips(
+    db_path: Path,
+    date_str: str | None,
+    line: str | None,
+) -> tuple[sqlite3.Connection, set[str], dict[str, str], dict[str, str]]:
+    """Resolve active trips for a given date and optional line filter.
+
+    Returns:
+        conn: Database connection (caller must close)
+        service_ids: Set of active service IDs
+        trip_to_line: Map of trip_id to line name
+        trip_to_source: Map of trip_id to source feed (cercanias/ld)
+    """
+    if date_str is None:
+        date_str = datetime.now().strftime("%Y%m%d")
+
+    conn = _connect(db_path)
+
+    # Get active services
+    service_ids = _get_active_services(conn, date_str)
+    if not service_ids:
+        return conn, service_ids, {}, {}
+
+    # Build trip query with optional line filter
+    svc_ph = ",".join("?" for _ in service_ids)
+    if line:
+        trip_query = f"""
+            SELECT t.trip_id, r.route_short_name as line, r.source
+            FROM trips t
+            JOIN routes r ON t.route_id = r.route_id
+            WHERE t.service_id IN ({svc_ph})
+            AND UPPER(r.route_short_name) = ?
+        """
+        trip_params = list(service_ids) + [line.upper()]
+    else:
+        trip_query = f"""
+            SELECT t.trip_id, r.route_short_name as line, r.source
+            FROM trips t
+            JOIN routes r ON t.route_id = r.route_id
+            WHERE t.service_id IN ({svc_ph})
+        """
+        trip_params = list(service_ids)
+
+    trip_rows = conn.execute(trip_query, trip_params).fetchall()
+    trip_to_line = {r["trip_id"]: r["line"] for r in trip_rows}
+    trip_to_source = {r["trip_id"]: r["source"] for r in trip_rows}
+
+    return conn, service_ids, trip_to_line, trip_to_source
+
+
 def search_schedule(
     db_path: Path,
     line: str | None,
@@ -290,10 +534,12 @@ def search_schedule(
     Returns list of dicts with departure_time, arrival_time, origin_stop, dest_stop,
     trip_id, line, intermediate_stops, train_type.
     """
-    if date_str is None:
-        date_str = datetime.now().strftime("%Y%m%d")
+    conn, service_ids, trip_to_line, trip_to_source = _resolve_trips(db_path, date_str, line)
 
-    conn = _connect(db_path)
+    if not trip_to_line:
+        conn.close()
+        return []
+
     origin_norm = _normalize(origin)
     dest_norm = _normalize(destination)
 
@@ -315,46 +561,6 @@ def search_schedule(
     dest_ids = {r["stop_id"] for r in dest_stops}
     origin_names = {r["stop_id"]: r["stop_name"] for r in origin_stops}
     dest_names = {r["stop_id"]: r["stop_name"] for r in dest_stops}
-
-    # Get active services
-    dt = datetime.strptime(date_str, "%Y%m%d")
-    day_col = dt.strftime("%A").lower()
-    services = conn.execute(
-        f"SELECT service_id FROM calendar WHERE start_date <= ? AND end_date >= ? AND {day_col} = 1",
-        (date_str, date_str)
-    ).fetchall()
-    service_ids = {r["service_id"] for r in services}
-
-    if not service_ids:
-        conn.close()
-        return []
-
-    # Build the trip filter: active services + optional line filter
-    svc_ph = ",".join("?" for _ in service_ids)
-    if line:
-        trip_query = f"""
-            SELECT t.trip_id, r.route_short_name as line
-            FROM trips t
-            JOIN routes r ON t.route_id = r.route_id
-            WHERE t.service_id IN ({svc_ph})
-            AND UPPER(r.route_short_name) = ?
-        """
-        trip_params = list(service_ids) + [line.upper()]
-    else:
-        trip_query = f"""
-            SELECT t.trip_id, r.route_short_name as line
-            FROM trips t
-            JOIN routes r ON t.route_id = r.route_id
-            WHERE t.service_id IN ({svc_ph})
-        """
-        trip_params = list(service_ids)
-
-    trip_rows = conn.execute(trip_query, trip_params).fetchall()
-    trip_to_line = {r["trip_id"]: r["line"] for r in trip_rows}
-
-    if not trip_to_line:
-        conn.close()
-        return []
 
     # Find trips that pass through both origin and destination stops
     # Use SQL to find matching pairs efficiently
@@ -407,9 +613,9 @@ def search_schedule(
                 continue
 
             dep = o["departure_time"]
-            if after_time and dep[:5] < after_time:
+            if after_time and _pad_time(dep)[:5] < after_time:
                 continue
-            if before_time and dep[:5] > before_time:
+            if before_time and _pad_time(dep)[:5] > before_time:
                 continue
 
             intermediate_stops = d["stop_sequence"] - o["stop_sequence"] - 1
@@ -417,6 +623,7 @@ def search_schedule(
             results.append({
                 "trip_id": tid,
                 "line": trip_to_line[tid],
+                "source": trip_to_source.get(tid, ""),
                 "departure_time": dep,
                 "arrival_time": d["arrival_time"],
                 "origin_stop": origin_names.get(o["stop_id"], o["stop_id"]),
@@ -428,6 +635,8 @@ def search_schedule(
 
     conn.close()
 
+    results = _merge_and_deduplicate(results)
+
     # Check for ambiguous stops in actual results
     if results:
         result_origins = sorted({r["origin_stop"] for r in results})
@@ -437,18 +646,7 @@ def search_schedule(
         if len(result_dests) > 1:
             raise AmbiguousStopError(destination, result_dests)
 
-    # Classify train types — per line
-    if results:
-        from .train_type import classify
-        by_line: dict[str, list[dict]] = {}
-        for r in results:
-            by_line.setdefault(r["line"], []).append(r)
-        for line_results in by_line.values():
-            max_stops = max(r["intermediate_stops"] for r in line_results)
-            for r in line_results:
-                r["train_type"] = classify(r["intermediate_stops"], max_stops).value
-
-    results.sort(key=lambda r: r["departure_time"])
+    results.sort(key=lambda r: _pad_time(r["departure_time"]))
     return results
 
 
@@ -466,10 +664,12 @@ def _search_stop_board(
     mode="departures": exclude trips ending at this stop, show final stop as destination.
     mode="arrivals": exclude trips starting at this stop, show first stop as origin.
     """
-    if date_str is None:
-        date_str = datetime.now().strftime("%Y%m%d")
+    conn, service_ids, trip_to_line, trip_to_source = _resolve_trips(db_path, date_str, line)
 
-    conn = _connect(db_path)
+    if not trip_to_line:
+        conn.close()
+        return []
+
     stop_norm = _normalize(stop)
 
     stop_rows = conn.execute(
@@ -482,39 +682,6 @@ def _search_stop_board(
 
     stop_ids = {r["stop_id"] for r in stop_rows}
     stop_name = stop_rows[0]["stop_name"]
-
-    dt = datetime.strptime(date_str, "%Y%m%d")
-    day_col = dt.strftime("%A").lower()
-    services = conn.execute(
-        f"SELECT service_id FROM calendar WHERE start_date <= ? AND end_date >= ? AND {day_col} = 1",
-        (date_str, date_str)
-    ).fetchall()
-    service_ids = {r["service_id"] for r in services}
-    if not service_ids:
-        conn.close()
-        return []
-
-    svc_ph = ",".join("?" for _ in service_ids)
-    if line:
-        trip_query = f"""
-            SELECT t.trip_id, r.route_short_name as line
-            FROM trips t JOIN routes r ON t.route_id = r.route_id
-            WHERE t.service_id IN ({svc_ph}) AND UPPER(r.route_short_name) = ?
-        """
-        trip_params = list(service_ids) + [line.upper()]
-    else:
-        trip_query = f"""
-            SELECT t.trip_id, r.route_short_name as line
-            FROM trips t JOIN routes r ON t.route_id = r.route_id
-            WHERE t.service_id IN ({svc_ph})
-        """
-        trip_params = list(service_ids)
-
-    trip_rows = conn.execute(trip_query, trip_params).fetchall()
-    trip_to_line = {r["trip_id"]: r["line"] for r in trip_rows}
-    if not trip_to_line:
-        conn.close()
-        return []
 
     stop_ph = ",".join("?" for _ in stop_ids)
     trip_list = list(trip_to_line.keys())
@@ -573,15 +740,16 @@ def _search_stop_board(
             tid = r["trip_id"]
             t = r[time_col]
 
-            if after_time and t[:5] < after_time:
+            if after_time and _pad_time(t)[:5] < after_time:
                 continue
-            if before_time and t[:5] > before_time:
+            if before_time and _pad_time(t)[:5] > before_time:
                 continue
 
             stop_names = {sr["stop_id"]: sr["stop_name"] for sr in stop_rows}
             entry = {
                 "trip_id": tid,
                 "line": trip_to_line[tid],
+                "source": trip_to_source.get(tid, ""),
                 "time": t,
                 "stop_name": stop_names.get(r["stop_id"], stop_name),
             }
@@ -594,13 +762,15 @@ def _search_stop_board(
 
     conn.close()
 
+    results = _merge_and_deduplicate(results)
+
     # Check for ambiguous stops in actual results
     if results:
         result_stops = sorted({r["stop_name"] for r in results})
         if len(result_stops) > 1:
             raise AmbiguousStopError(stop, result_stops)
 
-    results.sort(key=lambda r: r["time"])
+    results.sort(key=lambda r: _pad_time(r["time"]))
     return results
 
 

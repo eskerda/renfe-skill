@@ -1,11 +1,13 @@
 ---
 name: renfe-skill
-description: Check RENFE Cercanías, Rodalies, and Media Distancia train schedules, delays, and service alerts using GTFS data. Use when the user asks about train times, wants to travel between stations, or needs to know about disruptions on a specific line. Classifies trains as MD (express) or R (all-stops).
+description: Check RENFE train schedules, delays, and service alerts using GTFS data. Covers cercanías, rodalies, and long-distance (AVE, AVANT, ALVIA, Intercity, Regional, Media Distancia, Euromed). Use when the user asks about train times, wants to travel between stations, or needs to know about disruptions on a specific line. Classifies trains as MD (express) or R (all-stops).
 ---
 
-# RENFE Cercanías / Rodalies / Media Distancia
+# RENFE Cercanías / Rodalies / Long-distance
 
-Query RENFE commuter and regional rail schedules and realtime alerts via GTFS. Trains are automatically classified as MD (Media Distancia / express — fewer stops) or R (Rodalies / cercanías — all stops).
+Query RENFE train schedules and realtime alerts via GTFS. Covers cercanías, rodalies, and long-distance (AVE, AVANT, ALVIA, Intercity, Regional, Media Distancia, Euromed).
+
+Trains are automatically classified by type: MD (express) or R (all-stops) for cercanías lines, and by commercial product for long-distance.
 
 ## Setup
 
@@ -21,7 +23,7 @@ To register as a pi skill, symlink into your skills directory:
 ln -s <skill_dir> ~/.pi/agent/skills/renfe-skill
 ```
 
-GTFS static data is cached as a SQLite database at `~/.cache/renfe-skill/gtfs.db` (built from the GTFS zip on first run, ~5s). The zip is refreshed weekly. First run will download ~15MB.
+GTFS static data is cached as a SQLite database at `~/.cache/renfe-skill/gtfs.db` (built from both cercanías and long-distance GTFS zips on first run, ~10s). The zips are refreshed weekly. First run will download ~30MB.
 
 ## Commands
 
@@ -29,14 +31,14 @@ All commands use `uv run renfe` from the skill directory.
 
 ### Search schedule
 
-Find departures from origin to destination. Line is optional — when omitted, all lines serving both stops are shown.
+Find departures from origin to destination. Line is optional — when omitted, all lines serving both stops are shown. Works across cercanías, regional, and long-distance.
 
 ```bash
 uv run --directory <skill_dir> renfe schedule --from "Sants" --to "Sitges"
-uv run --directory <skill_dir> renfe schedule --line R11 --from "Girona" --to "Sants"
-uv run --directory <skill_dir> renfe schedule --line R11 --from "Sants" --to "Figueres" --after 18:00
 uv run --directory <skill_dir> renfe schedule --from "Sants" --to "Girona" --after now --before +2h
-uv run --directory <skill_dir> renfe schedule --from "Sants" --to "Caldes" --date 20260320
+uv run --directory <skill_dir> renfe schedule --from "Sants" --to "Camp Tarragona"  # AVE/AVANT
+uv run --directory <skill_dir> renfe schedule --line R11 --from "Sants" --to "Figueres"
+uv run --directory <skill_dir> renfe schedule --from "Sants" --to "Girona" --no-rt  # skip realtime
 ```
 
 ### Station departures board
@@ -104,7 +106,11 @@ uv run --directory <skill_dir> renfe routes --line C1
 
 ## Train type detection
 
-Trains are classified as MD (express) or R (all-stops) by comparing the number of intermediate stops each trip makes against the maximum for the same origin→destination pair. Trips with fewer than 60% of the max stops are classified as MD.
+When a train appears in both the cercanías and long-distance feeds, the tool merges both: the line code from cercanías (R11, R15) and the type from long-distance (MD, REGIONAL → R, REG.EXP. → RE).
+
+For cercanías-only trains, type is classified by stop ratio: trips with fewer than 60% of the max stops for the same origin→destination are express (MD), the rest are all-stops (R).
+
+For pure long-distance trains (AVE, AVANT, ALVIA, etc.), the line name is the commercial product — no separate type needed.
 
 The detection logic lives in `renfe_skill/train_type.py` and is pluggable — swap the strategy in the `classify()` function.
 
@@ -116,7 +122,9 @@ If a query matches multiple distinct stops with actual results (e.g. "Caldes" ma
 
 ## Supported networks
 
-Madrid, Barcelona, Rodalies Catalunya, Málaga, Sevilla, Valencia, Bilbao, Santander, Asturias, Cádiz, Murcia/Alicante, Castellón, Zaragoza.
+Cercanías: Madrid, Barcelona, Rodalies Catalunya, Málaga, Sevilla, Valencia, Bilbao, Santander, Asturias, Cádiz, Murcia/Alicante, Castellón, Zaragoza.
+
+Long-distance: AVE, AVANT, AVLO, ALVIA, Intercity, Regional, Media Distancia, Euromed, Trenhotel, TRENCELTA.
 
 ## Time arguments
 
@@ -129,7 +137,8 @@ All commands show the full day unless filtered with `--after` / `--before`.
 
 ## Tips
 
-- Line names: Madrid/regional use C1-C10, Rodalies Catalunya uses R1-R17/RG1/RL3 etc.
+- Line names: Madrid/regional use C1-C10, Rodalies Catalunya uses R1-R17/RG1/RL3, long-distance uses AVE/AVANT/ALVIA/etc.
 - Use `stops` command first if unsure of exact stop names.
 - The train number shown in output is the common key across all commands — use it to cross-reference schedule → positions → delays.
 - MD trains are significantly faster (e.g. Sants→Girona: ~1h05 MD vs ~1h30 R).
+- Omit --line to see all train types for a route (cercanías + long-distance mixed).
